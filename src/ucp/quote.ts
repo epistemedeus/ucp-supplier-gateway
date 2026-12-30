@@ -28,6 +28,8 @@ export interface QuoteState {
   listSubtotal?: number;
   /** A change the Buyer didn't ask for (e.g. a withdrawal), reported once as `quote_changed`. */
   notice?: string;
+  /** What the Business commits to (`"binding"` when absent, or `"indicative"`, open vocabulary). */
+  firmness?: string;
   /** JWS JSON General Serialization over the immutable terms, signed once at issue (optional). */
   signature?: QuoteSignature;
 }
@@ -41,6 +43,7 @@ export interface ExternalQuote {
   /** The account's subtotal for the bound lines when the quotation was issued (see `repriceDown`). */
   listSubtotal: number;
   expiresAt: Date;
+  firmness?: string;
   /** JWS JSON General Serialization over the immutable terms, signed once at issue (optional). */
   signature?: QuoteSignature;
 }
@@ -314,6 +317,7 @@ export function toUcpQuote(state: QuoteState): Record<string, unknown> {
   // proposal / accepted_id are echoed while the cycle they belong to is open.
   if (state.proposal) out.proposal = state.proposal;
   if (state.acceptedId) out.accepted_id = state.acceptedId;
+  if (state.firmness) out.firmness = state.firmness;
   if (state.signature) out.signature = state.signature;
   return out;
 }

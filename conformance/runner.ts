@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DRAFT_QUOTE_ID, loadDraftQuoteSchema } from "../src/ucp/quote-schema.js";
-import { type PublicJwk, isJwsJsonGeneral, sameQuoteTerms, verifyQuoteSignature } from "../src/ucp/quote-signing.js";
+import { type PublicJwk, type ResponseLineItem, isJwsJsonGeneral, sameQuoteTerms, verifyQuoteSignature } from "../src/ucp/quote-signing.js";
 import { UcpSchemas } from "../src/ucp/schemas.js";
 
 // Black-box conformance checks for the UCP quote extension proposed in #929 (draft schema:
@@ -37,6 +37,8 @@ export interface ConformanceConfig {
   agentProfile: string;
   /** Orderable test items; the second is used for extra-line checks when present. */
   items: { id: string; quantity: number }[];
+  /** Optional ISO 3166-1 alpha-2 country sent as `context.address_country` on Cart/Checkout creates and updates. */
+  country?: string;
   /** Used when the Business answers `{}` with quote_unavailable: a subtotal it will quote or accept. */
   proposalSubtotal?: number;
   hooks?: BusinessHooks;
@@ -113,9 +115,10 @@ export async function runConformance(cfg: ConformanceConfig): Promise<VectorResu
   };
 
   const lineItems = (items: { id: string; quantity: number }[]) => items.map((i) => ({ item: { id: i.id }, quantity: i.quantity }));
+  const ctxField = cfg.country ? { context: { address_country: cfg.country } } : {};
   const base = [cfg.items[0]!];
-  const createCart = (quote?: Json, items = base) => call("POST", "/carts", quote ? { line_items: lineItems(items), quote } : { line_items: lineItems(items) });
-  const updateCart = (id: string, quote?: Json, items = base) => call("PUT", `/carts/${encodeURIComponent(id)}`, quote ? { line_items: lineItems(items), quote } : { line_items: lineItems(items) });
+  const createCart = (quote?: Json, items = base) => call("POST", "/carts", quote ? { line_items: lineItems(items), ...ctxField, quote } : { line_items: lineItems(items), ...ctxField });
+  const updateCart = (id: string, quote?: Json, items = base) => call("PUT", `/carts/${encodeURIComponent(id)}`, quote ? { line_items: lineItems(items), ...ctxField, quote } : { line_items: lineItems(items), ...ctxField });
 
   /** A cart holding a `quoted` quotation: `{}` first, the configured proposal as fallback. */
   const openQuotation = async (): Promise<Json | undefined> => {
@@ -181,10 +184,28 @@ export async function runConformance(cfg: ConformanceConfig): Promise<VectorResu
     const immutOk = read.quote?.id === q.id && read.quote?.subtotal === q.subtotal;
     record("Q-IMMUT", "A quotation's subtotal never changes for its id", "§6", immutOk ? "pass" : "fail", immutOk ? "" : `read ${JSON.stringify(read.quote)} vs issued ${q.subtotal}`);
 
-    // Q-SIG & Q-SIG-IMMUT (optional #929 Dec 2026 signed quotations)
+    // Q-SIG & Q-SIG-IMMUT (Dec 30 #929 quote-signature spec)
+    const toResponseLines = (cart: Json): ResponseLineItem[] =>
+      (cart.line_items ?? []).map((li: Json) => ({
+        ...(typeof li.id === "string" ? { id: li.id } : {}),
+        ...(typeof li.parent_id === "string" ? { parent_id: li.parent_id } : {}),
+        item: {
+          id: li.item.id as string,
+          ...(li.item.quantity_unit ? { quantity_unit: li.item.quantity_unit } : {}),
+        },
+        quantity: li.quantity as number,
+      }));
+    const hasRequiredSupportedKey = Boolean(
+      requiredKids?.some((kid) => profileKeys.some((k) => k.kid === kid && (k.alg === "EdDSA" || k.alg === "ES256" || k.crv === "Ed25519" || k.crv === "P-256"))),
+    );
     if (q.signature === undefined) {
-      record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "skip", "quote.signature not present (optional)");
-      record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "quote.signature not present (optional)");
+      if (hasRequiredSupportedKey) {
+        record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "fail", "profile lists quote_signing_kids, but quote.signature is missing");
+        record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "Q-SIG failed");
+      } else {
+        record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "skip", "quote.signature not present (optional)");
+        record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "quote.signature not present (optional)");
+      }
     } else if (!isJwsJsonGeneral(q.signature)) {
       // Until #930 picks a carrier format, skip unrecognized formats (e.g. compact JWS in quote.signature.token).
       record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "skip", "unrecognized quote.signature format (expected JWS JSON General Serialization)");
@@ -193,7 +214,6 @@ export async function runConformance(cfg: ConformanceConfig): Promise<VectorResu
       record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "fail", "quote.signature present, but profile publishes no keys[]");
       record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", "skip", "Q-SIG failed");
     } else {
-      const responseItems = (quoted.line_items ?? []).map((li: Json) => ({ id: li.item.id as string, quantity: li.quantity as number }));
       const checkCopy = (cart: Json) =>
         verifyQuoteSignature({
           signature: cart.quote?.signature,
@@ -205,22 +225,11 @@ export async function runConformance(cfg: ConformanceConfig): Promise<VectorResu
             subtotal: cart.quote?.subtotal,
             currency: cart.currency,
             ...(cart.quote?.expires_at !== undefined ? { expires_at: cart.quote.expires_at } : {}),
-            line_items: (cart.line_items ?? []).map((li: Json) => ({ id: li.item.id as string, quantity: li.quantity as number })),
+            ...(cart.quote?.firmness !== undefined ? { firmness: cart.quote.firmness } : {}),
+            line_items: toResponseLines(cart),
           },
         });
-      const sigCheck = verifyQuoteSignature({
-        signature: q.signature,
-        profileKeys,
-        discoveryProfileUrl: discoveryUrl,
-        ...(requiredKids ? { requiredKids } : {}),
-        expected: {
-          id: q.id,
-          subtotal: q.subtotal,
-          currency: quoted.currency,
-          expires_at: q.expires_at,
-          line_items: responseItems,
-        },
-      });
+      const sigCheck = checkCopy(quoted);
       if (sigCheck.ok) {
         record("Q-SIG", "A signed quotation verifies against profile keys[] and binds profile_urls", "proposed in #929 thread", "pass", `verified ${sigCheck.verifiedAlgs.join(", ")}`);
         // Re-signing on read or non-deterministic ES256 is allowed: verify each copy and compare immutable terms only.
@@ -234,7 +243,7 @@ export async function runConformance(cfg: ConformanceConfig): Promise<VectorResu
           if (!copyCheck.ok || !copyCheck.statement) {
             sigImmutProblems.push(`${label} failed (${copyCheck.reason}: ${copyCheck.detail})`);
           } else if (!sameQuoteTerms(sigCheck.statement!, copyCheck.statement)) {
-            sigImmutProblems.push(`${label} signed different terms or expires_at`);
+            sigImmutProblems.push(`${label} signed different terms, firmness or expires_at`);
           }
         }
         record("Q-SIG-IMMUT", "Signed quotation terms stay identical across quoted, accepted and GET", "proposed in #929 thread", sigImmutProblems.length ? "fail" : "pass", sigImmutProblems.join("; "));
@@ -413,7 +422,15 @@ const extendsCart = (entries: Json[]) => extendsTo(entries, "dev.ucp.shopping.ca
 const codes = (body: Json): string[] => (body.messages ?? []).map((m: Json) => m.code);
 const hasCode = (body: Json, code: string) => codes(body).includes(code);
 const isEmpty = (o: unknown) => !!o && typeof o === "object" && Object.keys(o as object).length === 0;
-const sameQuote = (a: Json | undefined, b: Json | undefined) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const sameQuote = (a: Json | undefined, b: Json | undefined) => {
+  // Ignore `signature` so Businesses that re-sign on read (or use non-deterministic ES256) pass Q-BOTH.
+  const strip = (q: Json | undefined) => {
+    if (!q || typeof q !== "object") return null;
+    const { signature: _sig, ...rest } = q;
+    return rest;
+  };
+  return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
+};
 const firstMessage = (body: Json) => body.messages?.[0]?.content ?? "no message";
 
 /** Hooks for this gateway's admin routes (`ADMIN_TOKEN`), the reference implementation. */

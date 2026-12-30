@@ -25,15 +25,22 @@ export function servedQuoteSchema(schemaUrl: string, capabilityName: string) {
     return node;
   };
   const schema: Record<string, any> = { ...(absolutize(draft) as Record<string, any>), $id: schemaUrl, name: capabilityName };
-  // Pilot extension field from the #929 Dec 2026 thread; vendor/ucp-drafts/quote-pr930.json stays verbatim.
+  // Pilot extension fields from the Dec 30 #929 quote-signature spec branch; vendor/ucp-drafts/quote-pr930.json stays verbatim.
   if (schema.$defs?.quote?.properties) {
+    schema.$defs.quote.properties.firmness = {
+      type: "string",
+      default: "binding",
+      examples: ["binding", "indicative"],
+      description: "What the Business commits to. Absent means `binding`.",
+      ucp_request: "omit",
+    };
     schema.$defs.quote.properties.signature = {
       type: "object",
-      description: "Optional JWS JSON General Serialization (RFC 7515 §7.2.1) over the RFC 8785 canonical quote statement (id, account_id, currency, subtotal, line_items, expires_at, profile_urls). Keys resolve exclusively from the Business profile keys[].",
+      description: "Optional JWS JSON General Serialization (RFC 7515 §7.2.1) with protected header `typ: \"ucp-quote+jws\"` over the quote payload (`id`, `currency`, `subtotal`, `line_items`, `expires_at`, optional `firmness`, `profile_urls`). Keys resolve exclusively from the Business profile `keys[]`.",
       ucp_request: "omit",
       required: ["payload", "signatures"],
       properties: {
-        payload: { type: "string", description: "Base64url-encoded RFC 8785 canonical JSON statement." },
+        payload: { type: "string", pattern: "^[A-Za-z0-9_-]+$", description: "Base64url-encoded JSON payload." },
         signatures: {
           type: "array",
           minItems: 1,
@@ -41,8 +48,8 @@ export function servedQuoteSchema(schemaUrl: string, capabilityName: string) {
             type: "object",
             required: ["protected", "signature"],
             properties: {
-              protected: { type: "string", description: "Base64url-encoded JWS protected header carrying alg and kid." },
-              signature: { type: "string", description: "Base64url-encoded signature bytes." },
+              protected: { type: "string", pattern: "^[A-Za-z0-9_-]+$", description: "Base64url-encoded JWS protected header carrying `alg`, `kid`, and `typ: \"ucp-quote+jws\"`." },
+              signature: { type: "string", pattern: "^[A-Za-z0-9_-]+$", description: "Base64url-encoded signature bytes." },
             },
           },
         },

@@ -62,7 +62,7 @@ Requires Node.js 22+ and pnpm.
 
 ```bash
 pnpm install
-pnpm test          # 156 tests, including schema conformance, quote signing, RFC 9421, OAuth, webhooks, policy, shipping/tax, JSON catalog, Postgres, async checkout and MCP
+pnpm test          # 159 tests, including schema conformance, quote signing, RFC 9421, OAuth, webhooks, policy, shipping/tax, JSON catalog, Postgres, async checkout and MCP
 pnpm start         # mock SAP OCC on :9002, gateway on :8080
 ```
 
@@ -167,7 +167,7 @@ npx ucp-quote-conformance --origin https://business.example --token <buyer acces
 or in CI, as a GitHub Action:
 
 ```yaml
-- uses: swapnull-in/ucp-supplier-gateway@v0.5.0
+- uses: swapnull-in/ucp-supplier-gateway@v0.6.0
   with:
     origin: https://business.example
     token: ${{ secrets.UCP_TEST_BUYER_TOKEN }}
@@ -179,6 +179,8 @@ From a checkout of this repo:
 ```bash
 pnpm conformance --origin https://business.example --token <buyer access token> \
   --item SKU-1:10 --item SKU-2:20          # orderable test items; the second enables extra-line checks
+  [--profile-url https://…/.well-known/ucp?sellerId=…] # when discovery needs a query string
+  [--country US]                            # sends context.address_country on Cart/Checkout requests
   [--proposal 12345]                       # if the Business answers {} with quote_unavailable
   [--admin-token … --account-id …]         # this gateway's admin routes, for withdraw and out-of-band vectors
   [--place-orders]                         # complete test checkouts to check the Order: places REAL orders

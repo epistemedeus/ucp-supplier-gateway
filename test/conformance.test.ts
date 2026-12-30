@@ -154,11 +154,42 @@ describe("conformance runner catches broken Businesses", () => {
   it("skips Q-SIG cleanly for an unsigned Business", async () => {
     const proxy = await proxyServer(origin, (body) => {
       if (body.quote?.signature) delete body.quote.signature;
+      // Also clear quote_signing_kids so this simulates a truly unsigned Business.
+      const caps = body.ucp?.capabilities;
+      if (caps) for (const k of Object.keys(caps)) if (k.endsWith(".common.quote")) delete caps[k][0].config;
       return body;
     });
     const r = byId(await runConformance({ ...config(), fetch: proxy.fetch }));
     expect(r["Q-SIG"]!.outcome).toBe("skip");
     expect(r["Q-SIG-IMMUT"]!.outcome).toBe("skip");
+    await proxy.close();
+  });
+
+  it("fails Q-SIG when profile lists quote_signing_kids but quote.signature is absent", async () => {
+    const proxy = await proxyServer(origin, (body) => {
+      if (body.quote?.signature) delete body.quote.signature;
+      return body;
+    });
+    const r = byId(await runConformance({ ...config(), fetch: proxy.fetch }));
+    expect(r["Q-SIG"]!.outcome).toBe("fail");
+    expect(r["Q-SIG"]!.detail).toContain("quote_signing_kids");
+    await proxy.close();
+  });
+
+  it("passes Q-BOTH when a Business re-signs quote.signature on read, and sends context.address_country with --country", async () => {
+    const seenBodies: any[] = [];
+    let counter = 0;
+    const proxy = await proxyServer(origin, (body) => {
+      if (body.quote?.signature) body.quote.signature = { ...body.quote.signature, reSigned: ++counter };
+      return body;
+    });
+    const spyFetch: typeof fetch = (input, init) => {
+      if (init?.body) seenBodies.push(JSON.parse(init.body.toString()));
+      return proxy.fetch(input, init);
+    };
+    const r = byId(await runConformance({ ...config(), country: "US", fetch: spyFetch }));
+    expect(seenBodies.some((b) => b.context?.address_country === "US")).toBe(true);
+    expect(r["Q-BOTH"]!.outcome).toBe("pass");
     await proxy.close();
   });
 

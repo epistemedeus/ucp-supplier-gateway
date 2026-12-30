@@ -17,6 +17,9 @@ inputs:
   items:
     description: Orderable test items as space-separated SKU:QTY pairs, e.g. "SKU-1:10 SKU-2:20"
     required: true
+  country:
+    description: Optional ISO 3166-1 alpha-2 country sent as context.address_country on Cart/Checkout requests
+    required: false
   proposal:
     description: Subtotal to propose if the Business answers {} with quote_unavailable
     required: false
@@ -43,6 +46,7 @@ runs:
         UCPC_PROFILE_URL: ${{ inputs.profile-url }}
         UCPC_TOKEN: ${{ inputs.token }}
         UCPC_ITEMS: ${{ inputs.items }}
+        UCPC_COUNTRY: ${{ inputs.country }}
         UCPC_PROPOSAL: ${{ inputs.proposal }}
         UCPC_ADMIN_TOKEN: ${{ inputs.admin-token }}
         UCPC_ACCOUNT_ID: ${{ inputs.account-id }}
@@ -55,6 +59,7 @@ runs:
         args=(--origin "$UCPC_ORIGIN" --token "$UCPC_TOKEN")
         if [ -n "$UCPC_PROFILE_URL" ]; then args+=(--profile-url "$UCPC_PROFILE_URL"); fi
         for item in $UCPC_ITEMS; do args+=(--item "$item"); done
+        if [ -n "$UCPC_COUNTRY" ]; then args+=(--country "$UCPC_COUNTRY"); fi
         if [ -n "$UCPC_PROPOSAL" ]; then args+=(--proposal "$UCPC_PROPOSAL"); fi
         if [ -n "$UCPC_ADMIN_TOKEN" ] && [ -n "$UCPC_ACCOUNT_ID" ]; then args+=(--admin-token "$UCPC_ADMIN_TOKEN" --account-id "$UCPC_ACCOUNT_ID"); fi
         if [ "$UCPC_PLACE_ORDERS" = "true" ]; then args+=(--place-orders); fi

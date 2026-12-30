@@ -1,10 +1,12 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+  QUOTE_JWS_TYP,
   buildQuoteStatement,
   canonicalJson,
   createMultiQuoteSigner,
   generateQuoteSigner,
+  lineItemsMatchBijection,
   normalizeProfileUrl,
   quoteSignerFromPrivateJwk,
   verifyQuoteSignature,
@@ -77,10 +79,12 @@ describe("quote signing and verification (#929 Dec 2026 consensus)", () => {
 
     const statement = makeStatement();
     expect(statement.line_items).toEqual([
-      { id: "HX-1040", quantity: 20 },
-      { id: "SG-220", quantity: 10 },
+      { item: { id: "HX-1040" }, quantity: 20 },
+      { item: { id: "SG-220" }, quantity: 10 },
     ]);
     const signature = signer.sign(statement);
+    const protectedHdr = JSON.parse(Buffer.from(signature.signatures[0]!.protected, "base64url").toString("utf8"));
+    expect(protectedHdr.typ).toBe(QUOTE_JWS_TYP);
     const verified = verifyQuoteSignature({
       signature,
       profileKeys: signer.publicJwks,
@@ -92,8 +96,8 @@ describe("quote signing and verification (#929 Dec 2026 consensus)", () => {
         currency: "USD",
         expires_at: statement.expires_at,
         line_items: [
-          { id: "SG-220", quantity: 10 },
-          { id: "HX-1040", quantity: 20 },
+          { item: { id: "SG-220", quantity_unit: { unit: "C62", scale: 0 } }, quantity: 10 },
+          { item: { id: "HX-1040" }, quantity: 20 },
         ],
       },
     });
@@ -183,11 +187,79 @@ describe("quote signing and verification (#929 Dec 2026 consensus)", () => {
     // Only an unrecognized alg present.
     const pqOnly = {
       payload: sig.payload,
-      signatures: [{ protected: Buffer.from(JSON.stringify({ alg: "ML-DSA-65", kid: "pq-1" })).toString("base64url"), signature: "AAAA" }],
+      signatures: [{ protected: Buffer.from(JSON.stringify({ alg: "ML-DSA-65", kid: "pq-1", typ: QUOTE_JWS_TYP })).toString("base64url"), signature: "AAAA" }],
     };
     expect(
       verifyQuoteSignature({ signature: pqOnly, profileKeys: signer.publicJwks, discoveryProfileUrl: PROFILE_URL }),
     ).toMatchObject({ ok: false, reason: "unsupported_only" });
+
+    // Wrong or missing `typ` header fails (RFC 8725 §3.11 cross-protocol confusion protection).
+    const wrongTyp = {
+      payload: sig.payload,
+      signatures: [{ protected: Buffer.from(JSON.stringify({ alg: "EdDSA", kid: signer.kids[0], typ: "ap2+jws" })).toString("base64url"), signature: sig.signatures[0]!.signature }],
+    };
+    expect(
+      verifyQuoteSignature({ signature: wrongTyp, profileKeys: signer.publicJwks, discoveryProfileUrl: PROFILE_URL }),
+    ).toMatchObject({ ok: false, reason: "bad_typ" });
+  });
+
+  it("enforces firmness matching, unit/scale normalization, any-order bijection, and parent_id nesting rules", () => {
+    const signer = generateQuoteSigner("EdDSA");
+    const stmt = makeStatement({
+      firmness: "indicative",
+      lines: [{ itemId: "BANANA", quantity: 190, quantityUnit: { unit: "LBR", scale: 2 } }],
+    });
+    const sig = signer.sign(stmt);
+
+    // Absent firmness (defaults to "binding") must NOT match "indicative".
+    expect(
+      verifyQuoteSignature({
+        signature: sig,
+        profileKeys: signer.publicJwks,
+        discoveryProfileUrl: PROFILE_URL,
+        expected: { line_items: [{ item: { id: "BANANA", quantity_unit: { unit: "LBR", scale: 2 } }, quantity: 190 }] },
+      }),
+    ).toMatchObject({ ok: false, reason: "mismatch" });
+
+    // Top-level bundle + valid component child line passes (child excluded from comparison).
+    expect(
+      verifyQuoteSignature({
+        signature: sig,
+        profileKeys: signer.publicJwks,
+        discoveryProfileUrl: PROFILE_URL,
+        expected: {
+          firmness: "indicative",
+          line_items: [
+            { id: "li_top", item: { id: "BANANA", quantity_unit: { unit: "LBR", scale: 2 } }, quantity: 190 },
+            { id: "li_child", parent_id: "li_top", item: { id: "BAG" }, quantity: 1 },
+          ],
+        },
+      }),
+    ).toMatchObject({ ok: true });
+
+    // Dangling parent_id fails as invalid nesting graph.
+    expect(
+      verifyQuoteSignature({
+        signature: sig,
+        profileKeys: signer.publicJwks,
+        discoveryProfileUrl: PROFILE_URL,
+        expected: {
+          firmness: "indicative",
+          line_items: [
+            { id: "li_top", item: { id: "BANANA", quantity_unit: { unit: "LBR", scale: 2 } }, quantity: 190 },
+            { id: "li_bad", parent_id: "li_missing", item: { id: "BAG" }, quantity: 1 },
+          ],
+        },
+      }),
+    ).toMatchObject({ ok: false, reason: "mismatch" });
+
+    // Unit mismatch fails (LBR scale 2 != KGM scale 2).
+    expect(
+      lineItemsMatchBijection(
+        [{ item: { id: "X", quantity_unit: { unit: "LBR", scale: 2 } }, quantity: 10 }],
+        [{ item: { id: "X", quantity_unit: { unit: "KGM", scale: 2 } }, quantity: 10 }],
+      ),
+    ).toBe(false);
   });
 
   it("keeps the exact same signature across quoted -> accepted -> withdrawn, and re-signs on price-fall reissue", () => {

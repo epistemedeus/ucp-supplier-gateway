@@ -2,7 +2,7 @@ import { parseArgs } from "node:util";
 import { type ConformanceConfig, formatReport, gatewayAdminHooks, runConformance } from "./runner.js";
 
 export const USAGE = `Usage: ucp-quote-conformance --origin <https://business.example> [--profile-url <url>] --token <buyer access token> --item SKU:QTY [--item SKU:QTY]
-       [--proposal <subtotal>] [--admin-token <token> --account-id <id>] [--place-orders] [--agent-profile <url>] [--json]
+       [--country <US>] [--proposal <subtotal>] [--admin-token <token> --account-id <id>] [--place-orders] [--agent-profile <url>] [--json]
 
 Checks a UCP Business against the quote extension proposed in UCP #929 (draft schema: PR #930).
 --place-orders completes test checkouts to check the Order: it places real orders on the Business.`;
@@ -16,6 +16,7 @@ export async function main(argv: string[], schemas?: ConformanceConfig["schemas"
       "profile-url": { type: "string" },
       token: { type: "string" },
       item: { type: "string", multiple: true },
+      country: { type: "string" },
       proposal: { type: "string" },
       "agent-profile": { type: "string", default: "https://conformance.invalid/platform-profile.json" },
       "admin-token": { type: "string" },
@@ -48,6 +49,7 @@ export async function main(argv: string[], schemas?: ConformanceConfig["schemas"
     token: values.token,
     agentProfile: values["agent-profile"]!,
     items,
+    ...(values.country ? { country: values.country } : {}),
     ...(values.proposal ? { proposalSubtotal: Number(values.proposal) } : {}),
     ...(values["admin-token"] && values["account-id"] ? { hooks: gatewayAdminHooks(values.origin, values["admin-token"], values["account-id"]) } : {}),
     ...(values["place-orders"] ? { placeOrders: true } : {}),

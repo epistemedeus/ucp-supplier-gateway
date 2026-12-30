@@ -1,16 +1,15 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, type KeyObject, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
 
-// Signed quotations for the UCP #929 quote extension, aligned with the Dec 2026 thread consensus
-// (Storeware, Dextrio, PairRail, Firm Offer):
-// - JWS JSON General Serialization (RFC 7515 §7.2.1) carrying one or more signatures over a single
-//   RFC 8785 (JCS) canonical JSON payload, so single-alg and hybrid quotes share one field.
-// - No `status` inside the signed statement: one `id` carries one immutable set of terms and
-//   `expires_at`, and stays verifiable across `quoted` -> `accepted` -> `withdrawn` and Cart -> Checkout.
-// - Keys are discovered ONLY from the Business's UCP profile `keys[]` (2026-08-25 name), never from
-//   a URL carried inside the quote. Verifiers select keys by (`kid`, `alg`) together.
-// - The signed statement carries `profile_urls`, compared after normalization against the exact
-//   profile URL the Platform started discovery from.
+// Signed quotations for the UCP #929 quote extension, matching the converged Dec 30, 2026
+// spec branch (frostyhand/ucp-spec:quote-signature):
+// - JWS in General JSON Serialization (RFC 7515 §7.2.1) with the payload attached.
+// - Protected header carries `alg`, `kid`, and `typ: "ucp-quote+jws"` (RFC 8725 §3.11).
+// - Payload uses UCP `line_items` shape (`item.id`, optional `item.quantity_unit` {unit, scale},
+//   `quantity`), top-level lines only, `firmness` (absent = "binding"), `profile_urls`, no `status`.
+// - Business-own fields (such as `account_id`) are permitted; Platforms ignore unknown fields.
+// - Keys resolve exclusively from the Business's UCP profile `keys[]` by (`kid`, `alg`).
 
+export const QUOTE_JWS_TYP = "ucp-quote+jws";
 export type SupportedQuoteAlg = "EdDSA" | "ES256";
 
 export interface PublicJwk {
@@ -34,19 +33,35 @@ export interface QuoteSignature {
   signatures: JwsSignatureEntry[];
 }
 
+export interface QuantityUnitRef {
+  unit: string;
+  scale?: number;
+}
+
+export interface QuotePayloadLineItem {
+  item: {
+    id: string;
+    quantity_unit?: QuantityUnitRef;
+  };
+  quantity: number;
+}
+
 export interface QuoteStatement {
   id: string;
-  account_id: string;
   currency: string;
   subtotal: number;
-  line_items: { id: string; quantity: number }[];
+  line_items: QuotePayloadLineItem[];
   expires_at: string;
+  /** What the Business commits to (`"binding"` when absent, or `"indicative"`, open vocabulary). */
+  firmness?: string;
   profile_urls: string[];
+  /** Business-own extension field (outside shared spec fields). */
+  account_id?: string;
 }
 
 export interface QuoteSigner {
   readonly publicJwks: readonly PublicJwk[];
-  /** Distinct `kid`s required on every quotation signed by this signer (advertised in profile config). */
+  /** Distinct `kid`s required on every quotation signed by this signer (advertised in `config.quote_signing_kids`). */
   readonly kids: readonly string[];
   sign(statement: QuoteStatement): QuoteSignature;
 }
@@ -116,44 +131,84 @@ export function isJwsJsonGeneral(sig: unknown): sig is QuoteSignature {
   return typeof env.payload === "string" && env.payload.length > 0 && Array.isArray(env.signatures) && env.signatures.length > 0;
 }
 
+/** Normalizes a line's machine unit/scale (absent means `C62` at scale 0 per UCP). */
+function normLineKey(line: QuotePayloadLineItem): string {
+  const unit = line.item.quantity_unit?.unit ?? "C62";
+  const scale = line.item.quantity_unit?.scale ?? 0;
+  return canonicalJson([line.item.id, line.quantity, unit, scale]);
+}
+
+function normFirmness(value: string | undefined): string {
+  return value ?? "binding";
+}
+
+/** True if two line-item lists match as a 1-to-1 bijection in any order (comparing id, quantity, unit, scale). */
+export function lineItemsMatchBijection(a: readonly QuotePayloadLineItem[], b: readonly QuotePayloadLineItem[]): boolean {
+  if (a.length !== b.length) return false;
+  const counts = new Map<string, number>();
+  for (const li of a) {
+    const k = normLineKey(li);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  for (const li of b) {
+    const k = normLineKey(li);
+    const n = counts.get(k) ?? 0;
+    if (n === 0) return false;
+    if (n === 1) counts.delete(k);
+    else counts.set(k, n - 1);
+  }
+  return counts.size === 0;
+}
+
 /** Compares only the immutable terms of two signed quote statements (ignoring status / re-signing). */
 export function sameQuoteTerms(a: QuoteStatement, b: QuoteStatement): boolean {
-  const normLines = (items: readonly { id: string; quantity: number }[]) =>
-    [...items].map((l) => ({ id: l.id, quantity: l.quantity })).sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
   return (
     a.id === b.id &&
     a.currency === b.currency &&
     a.subtotal === b.subtotal &&
     Date.parse(a.expires_at) === Date.parse(b.expires_at) &&
-    canonicalJson(normLines(a.line_items)) === canonicalJson(normLines(b.line_items))
+    normFirmness(a.firmness) === normFirmness(b.firmness) &&
+    lineItemsMatchBijection(a.line_items, b.line_items)
   );
 }
+
 /** Canonicalizes a list of profile URLs: normalized, deduplicated, sorted. */
 export function normalizeProfileUrls(urls: readonly string[]): string[] {
   return [...new Set(urls.map(normalizeProfileUrl))].sort();
 }
 
-/** Builds a canonical `QuoteStatement` from internal quote data (line items sorted by id). */
+/** Builds a canonical `QuoteStatement` matching the Dec 30 #929 payload shape. */
 export function buildQuoteStatement(input: {
   id: string;
-  accountId: string;
+  accountId?: string;
   currency: string;
   subtotal: number;
-  lines: readonly { itemId: string; quantity: number }[];
+  lines: readonly { itemId: string; quantity: number; quantityUnit?: QuantityUnitRef }[];
   expiresAt: Date;
+  firmness?: string;
   profileUrls: readonly string[];
 }): QuoteStatement {
-  return {
+  const statement: QuoteStatement = {
     id: input.id,
-    account_id: input.accountId,
     currency: input.currency,
     subtotal: input.subtotal,
     line_items: [...input.lines]
-      .map((l) => ({ id: l.itemId, quantity: l.quantity }))
-      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+      .map((l): QuotePayloadLineItem => ({
+        item: {
+          id: l.itemId,
+          ...(l.quantityUnit
+            ? { quantity_unit: { unit: l.quantityUnit.unit, scale: l.quantityUnit.scale ?? 0 } }
+            : {}),
+        },
+        quantity: l.quantity,
+      }))
+      .sort((a, b) => (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0)),
     expires_at: input.expiresAt.toISOString(),
     profile_urls: normalizeProfileUrls(input.profileUrls),
   };
+  if (input.firmness && input.firmness !== "binding") statement.firmness = input.firmness;
+  if (input.accountId) statement.account_id = input.accountId;
+  return statement;
 }
 
 /** RFC 7638 JWK SHA-256 Thumbprint, base64url-encoded. */
@@ -168,10 +223,12 @@ export function jwkThumbprint(jwk: PublicJwk): string {
   return createHash("sha256").update(canonicalJson(required)).digest("base64url");
 }
 
+/** Derives a JWK's algorithm from `alg`, else from `crv`. Keys with neither (e.g. AKP without alg) are unusable. */
 function keyAlg(jwk: PublicJwk): string | undefined {
   if (typeof jwk.alg === "string") return jwk.alg;
   if (jwk.kty === "OKP" && jwk.crv === "Ed25519") return "EdDSA";
   if (jwk.kty === "EC" && jwk.crv === "P-256") return "ES256";
+  if (jwk.kty === "EC" && jwk.crv === "P-384") return "ES384";
   return undefined;
 }
 
@@ -218,7 +275,10 @@ function createSignerFromKey(spec: { alg: SupportedQuoteAlg; publicJwk: PublicJw
     kids: [spec.publicJwk.kid],
     sign(statement: QuoteStatement): QuoteSignature {
       const payload = Buffer.from(canonicalJson(statement), "utf8").toString("base64url");
-      const protectedB64 = Buffer.from(canonicalJson({ alg: spec.alg, kid: spec.publicJwk.kid }), "utf8").toString("base64url");
+      const protectedB64 = Buffer.from(
+        canonicalJson({ alg: spec.alg, kid: spec.publicJwk.kid, typ: QUOTE_JWS_TYP }),
+        "utf8",
+      ).toString("base64url");
       const sig = rawSign(spec.alg, spec.privateKey, Buffer.from(`${protectedB64}.${payload}`, "ascii")).toString("base64url");
       return { payload, signatures: [{ protected: protectedB64, signature: sig }] };
     },
@@ -244,6 +304,7 @@ export function createMultiQuoteSigner(signers: readonly QuoteSigner[]): QuoteSi
 export type SignatureFailureReason =
   | "missing_signature"
   | "bad_format"
+  | "bad_typ"
   | "bad_payload"
   | "wrong_profile"
   | "key_unavailable"
@@ -261,13 +322,20 @@ export interface VerifyQuoteResult {
   verifiedKids: string[];
 }
 
+export interface ResponseLineItem {
+  id?: string;
+  parent_id?: string;
+  item: { id: string; quantity_unit?: QuantityUnitRef };
+  quantity: number;
+}
+
 export interface VerifyQuoteInput {
   signature: unknown;
   /** Public keys from the Business's UCP profile `keys[]` (never from the quote). */
   profileKeys: readonly PublicJwk[];
   /** The exact discovery profile URL the Platform started from. */
   discoveryProfileUrl: string;
-  /** When the profile lists quote signing key ids, every supported listed key must have a valid signature. */
+  /** When the profile lists `quote_signing_kids`, every listed key whose `alg` is supported must verify. */
   requiredKids?: readonly string[];
   /** Optional response fields to cross-check against the signed statement. */
   expected?: {
@@ -275,26 +343,48 @@ export interface VerifyQuoteInput {
     subtotal?: number;
     currency?: string;
     expires_at?: string;
-    line_items?: readonly { id: string; quantity: number }[];
+    firmness?: string;
+    line_items?: readonly ResponseLineItem[];
   };
 }
 
 /**
- * Verifies a `quote.signature` envelope against keys from the Business's UCP profile.
- * Rules match the #929 Dec 2026 consensus:
- * - Keys are selected by (`kid`, `alg`) together (never `kid` alone).
- * - Every signature with a supported `alg` is verified; unrecognized `alg`s are ignored.
- * - Fails if no supported signature verifies, or if a required `kid` (with a supported key) is missing.
- * - `profile_urls` must contain the normalized discovery URL the Platform started from.
+ * Validates the `parent_id` nesting graph and returns only top-level lines.
+ * Returns undefined if a `parent_id` names no line or forms a cycle.
+ */
+function topLevelLines(lines: readonly ResponseLineItem[]): QuotePayloadLineItem[] | undefined {
+  const byId = new Map<string, ResponseLineItem>();
+  for (const li of lines) if (li.id !== undefined) byId.set(li.id, li);
+
+  for (const li of lines) {
+    if (li.parent_id === undefined) continue;
+    if (!byId.has(li.parent_id)) return undefined; // dangling parent_id
+    const seen = new Set<string>();
+    let cur: ResponseLineItem | undefined = li;
+    while (cur?.parent_id !== undefined) {
+      if (cur.id !== undefined) {
+        if (seen.has(cur.id)) return undefined; // cycle
+        seen.add(cur.id);
+      }
+      cur = byId.get(cur.parent_id);
+      if (!cur) return undefined;
+    }
+  }
+  return lines.filter((li) => li.parent_id === undefined).map((li) => ({ item: li.item, quantity: li.quantity }));
+}
+
+/**
+ * Verifies a `quote.signature` envelope against keys from the Business's UCP profile,
+ * following the Dec 30 #929 `quote-signature` specification.
  */
 export function verifyQuoteSignature(input: VerifyQuoteInput): VerifyQuoteResult {
   const empty = { verifiedAlgs: [] as string[], verifiedKids: [] as string[] };
   if (!input.signature || typeof input.signature !== "object") return { ok: false, reason: "missing_signature", detail: "quote.signature missing", ...empty };
 
-  const env = input.signature as { payload?: unknown; signatures?: unknown };
-  if (typeof env.payload !== "string" || env.payload.length === 0 || !Array.isArray(env.signatures) || env.signatures.length === 0) {
+  if (!isJwsJsonGeneral(input.signature)) {
     return { ok: false, reason: "bad_format", detail: "Expected JWS JSON General Serialization with payload and signatures[]", ...empty };
   }
+  const env = input.signature;
 
   let statement: QuoteStatement;
   try {
@@ -302,8 +392,8 @@ export function verifyQuoteSignature(input: VerifyQuoteInput): VerifyQuoteResult
   } catch {
     return { ok: false, reason: "bad_payload", detail: "Payload is not valid base64url JSON", ...empty };
   }
-  if (!statement || typeof statement !== "object" || !Array.isArray(statement.profile_urls)) {
-    return { ok: false, reason: "bad_payload", detail: "Signed statement missing profile_urls[]", ...empty };
+  if (!statement || typeof statement !== "object" || !Array.isArray(statement.profile_urls) || !Array.isArray(statement.line_items)) {
+    return { ok: false, reason: "bad_payload", detail: "Signed statement missing profile_urls[] or line_items[]", ...empty };
   }
 
   // Profile binding: normalized comparison against the exact discovery URL the Platform started from.
@@ -336,18 +426,22 @@ export function verifyQuoteSignature(input: VerifyQuoteInput): VerifyQuoteResult
     if (typeof protectedB64 !== "string" || typeof sigB64 !== "string") {
       return { ok: false, reason: "bad_format", detail: "Signature entry missing protected or signature", statement, verifiedAlgs, verifiedKids };
     }
-    let header: { alg?: unknown; kid?: unknown };
+    let header: { alg?: unknown; kid?: unknown; typ?: unknown };
     try {
-      header = JSON.parse(Buffer.from(protectedB64, "base64url").toString("utf8")) as { alg?: unknown; kid?: unknown };
+      header = JSON.parse(Buffer.from(protectedB64, "base64url").toString("utf8")) as { alg?: unknown; kid?: unknown; typ?: unknown };
     } catch {
       return { ok: false, reason: "bad_format", detail: "Protected header is not valid base64url JSON", statement, verifiedAlgs, verifiedKids };
     }
     if (!isSupportedAlg(header.alg)) continue;
     sawSupported = true;
+    // RFC 8725 §3.11: reject missing or mismatched `typ` on supported entries.
+    if (header.typ !== QUOTE_JWS_TYP) {
+      return { ok: false, reason: "bad_typ", detail: `Expected protected header typ="${QUOTE_JWS_TYP}", got ${JSON.stringify(header.typ)}`, statement, verifiedAlgs, verifiedKids };
+    }
     if (typeof header.kid !== "string" || header.kid.length === 0) {
       return { ok: false, reason: "key_unavailable", detail: `Signature with alg ${header.alg} missing kid`, statement, verifiedAlgs, verifiedKids };
     }
-    // Select key by BOTH `kid` and `alg`.
+    // Select key by BOTH `kid` and `alg` (never from `jwk`, `jku`, `x5c`, or `x5u` in the quote).
     const jwk = input.profileKeys.find((k) => k.kid === header.kid && keyAlg(k) === header.alg);
     if (!jwk) {
       return { ok: false, reason: "key_unavailable", detail: `No profile key matches kid=${header.kid} and alg=${header.alg}`, statement, verifiedAlgs, verifiedKids };
@@ -371,7 +465,7 @@ export function verifyQuoteSignature(input: VerifyQuoteInput): VerifyQuoteResult
     return { ok: false, reason: "unsupported_only", detail: "No signature uses a supported algorithm (EdDSA, ES256)", statement, verifiedAlgs, verifiedKids };
   }
 
-  // If the profile names quote signing kids, require a valid signature for every listed key whose alg we support.
+  // Require every listed `quote_signing_kids` whose key has a supported `alg`.
   if (input.requiredKids && input.requiredKids.length > 0) {
     for (const kid of input.requiredKids) {
       const matchingSupported = input.profileKeys.filter((k) => k.kid === kid && isSupportedAlg(keyAlg(k)));
@@ -396,11 +490,16 @@ export function verifyQuoteSignature(input: VerifyQuoteInput): VerifyQuoteResult
     if (e.expires_at !== undefined && Date.parse(statement.expires_at) !== Date.parse(e.expires_at)) {
       return { ok: false, reason: "mismatch", detail: `Signed expires_at ${statement.expires_at} != response expires_at ${e.expires_at}`, statement, verifiedAlgs, verifiedKids };
     }
+    if (normFirmness(statement.firmness) !== normFirmness(e.firmness)) {
+      return { ok: false, reason: "mismatch", detail: `Signed firmness ${normFirmness(statement.firmness)} != response firmness ${normFirmness(e.firmness)}`, statement, verifiedAlgs, verifiedKids };
+    }
     if (e.line_items !== undefined) {
-      const norm = (items: readonly { id: string; quantity: number }[]) =>
-        [...items].map((l) => ({ id: l.id, quantity: l.quantity })).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      if (canonicalJson(norm(statement.line_items)) !== canonicalJson(norm(e.line_items))) {
-        return { ok: false, reason: "mismatch", detail: `Signed line_items do not match response line_items`, statement, verifiedAlgs, verifiedKids };
+      const topLevel = topLevelLines(e.line_items);
+      if (!topLevel) {
+        return { ok: false, reason: "mismatch", detail: "Response line_items have an invalid parent_id nesting graph", statement, verifiedAlgs, verifiedKids };
+      }
+      if (!lineItemsMatchBijection(statement.line_items, topLevel)) {
+        return { ok: false, reason: "mismatch", detail: "Signed line_items do not match top-level response line_items", statement, verifiedAlgs, verifiedKids };
       }
     }
   }
